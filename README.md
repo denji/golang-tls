@@ -8,7 +8,7 @@ from production deployment, explains the trust model behind certificate
 validation, and provides runnable starting points for HTTPS and raw TLS over
 TCP. It also documents operational concerns that are easy to miss in small
 examples: timeouts, graceful shutdown, certificate rotation, SNI, mutual TLS,
-HTTP/2, and compatibility across Go releases.
+HTTP/2, post-quantum key exchange, browser certificate trust-policy changes, and compatibility across Go releases.
 
 The examples target currently supported Go toolchains. Version-specific
 behavior is called out rather than hidden behind a single claim of
@@ -109,7 +109,7 @@ leave cipher-suite and key-exchange selection to the Go implementation.
 | Enable TLS 1.0 or TLS 1.1 for compatibility | Modern Go defaults favor TLS 1.2 or newer. Do not lower the minimum globally to accommodate an obsolete peer. |
 | Disable certificate verification to get a connection working | Configure the correct trust roots and expected server name. |
 | Use `net.Dial` and then assemble TLS manually | Use `tls.Dialer.DialContext` or `http.Client` with request contexts. |
-| Assume key exchange is always classical | Recent Go releases enable hybrid post-quantum key exchanges by default. Test older middleboxes and TLS inspection appliances. |
+| Assume key exchange is always classical | Go 1.24+ enables `X25519MLKEM768` by default; Go 1.26+ adds `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`. Leave `CurvePreferences` unset unless a reviewed compatibility or policy requirement demands an override. Test middleboxes and TLS inspection appliances. |
 
 An explicit minimum version makes the policy visible:
 
@@ -151,10 +151,119 @@ reading the release notes for the exact toolchain deployed.
 | Go 1.26 | Additional hybrid post-quantum key exchanges became enabled by default. |
 | Go 1.27 | Compatibility `GODEBUG` switches for several legacy TLS behaviors were removed; ML-DSA TLS 1.3 signatures and additional post-quantum key-exchange support were added. |
 
-As of 15 November 2026, the latest Go 1.27 patch release is Go 1.27.4
+As of 6 December 2026, the latest Go 1.27 patch release is Go 1.27.4
 (released 10 November 2026). It includes security fixes, including updates to
 `net/http` and other standard-library components. Use the latest patch release
 available for the deployed release line, not merely the initial release tag.
+
+### Post-quantum key exchange in TLS 1.3
+
+The post-quantum transition is no longer only a draft-stage topic. [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024)
+standardizes three **hybrid** TLS 1.3 key-exchange groups. Each combines a
+classical ephemeral Diffie–Hellman exchange with the NIST-standardized
+[ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) key-encapsulation mechanism.
+The hybrid construction is intended to remain secure if at least one of its
+classical or post-quantum components remains secure.
+
+| TLS 1.3 supported group | Classical component | Post-quantum component | Client key-share size | Server key-share size |
+|---|---|---|---:|---:|
+| `X25519MLKEM768` | X25519 | ML-KEM-768 | 1,216 bytes | 1,120 bytes |
+| `SecP256r1MLKEM768` | NIST P-256 | ML-KEM-768 | 1,249 bytes | 1,153 bytes |
+| `SecP384r1MLKEM1024` | NIST P-384 | ML-KEM-1024 | 1,665 bytes | 1,665 bytes |
+
+The sizes above are the encoded `key_exchange` shares defined by RFC 10024,
+not the size of the complete TLS record or ClientHello.
+
+Go's defaults have evolved in stages:
+
+- Go 1.24 added `X25519MLKEM768` to the default supported key exchanges.
+- Go 1.26 added `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`.
+- In current Go releases, these groups are considered automatically when
+  `tls.Config.CurvePreferences` is left empty. The peer must also support a
+  compatible hybrid group, and hybrid groups are TLS 1.3-only.
+- `CurvePreferences` is named for historical reasons: it now controls TLS
+  supported groups, including hybrid KEM groups. Setting it explicitly can
+  disable hybrid groups that are not in the list. Its order is not a way to
+  force preference; Go applies its own internal preference order.
+
+**Do not add a `CurvePreferences` list just to prefer X25519.** That can
+accidentally remove hybrid groups or future defaults. Leave it unset unless
+you have a measured interoperability issue, a documented compliance
+requirement, or a deliberate compatibility policy. Environment switches such
+as `GODEBUG=tlsmlkem=0` and `GODEBUG=tlssecpmlkem=0` are diagnostic or
+temporary compatibility controls, not routine production tuning.
+
+In current Go releases, `tls.ConnectionState.CurveID` identifies the
+negotiated key-exchange group, including hybrid groups. Log or measure it
+during controlled testing rather than inferring it from the configuration:
+
+```go
+// For an HTTP client, inspect this after client.Do has completed successfully.
+if resp.TLS != nil {
+    fmt.Printf("TLS key exchange group: %s\n", resp.TLS.CurveID)
+}
+```
+
+The larger hybrid key shares are a real wire-compatibility consideration.
+Test the complete path—client, Go service, ingress, CDN, load balancer, TLS
+inspection appliance, and any middleboxes—for ClientHello size limits,
+fragmentation, handshake latency, and fallback behavior. A connection that
+silently falls back to classical ECDHE is not evidence that a hybrid exchange
+was negotiated.
+
+#### X25519 versus P-256: choose by role and constraints
+
+X25519 and P-256 are both classical elliptic-curve key-agreement mechanisms
+with roughly 128-bit classical security. Neither is post-quantum by itself.
+The meaningful comparison is not a universal winner/loser decision:
+
+- **X25519** is widely deployed and is the IETF-recommended hybrid default in
+  `X25519MLKEM768`. It has a compact 32-byte classical public share and is
+  generally a strong default when there is no policy constraint.
+- **P-256 (`secp256r1`)** remains widely interoperable and is important in
+  environments whose validated cryptographic modules or regulatory profiles
+  require NIST-approved key-establishment mechanisms. Its uncompressed
+  ephemeral public share is 65 bytes.
+- **P-384** is available in `SecP384r1MLKEM1024` for profiles that require a
+  larger classical security margin and the corresponding ML-KEM-1024 group.
+
+The benchmark figures in the Shattered article are not a universal ranking.
+Curve performance depends on CPU instructions, cryptographic library,
+compiler, FIPS mode, and whether the measurement covers an isolated operation,
+a complete TLS handshake, or a hybrid handshake. The cited USENIX ENG25519
+paper evaluates a specially optimized X25519/Ed25519 implementation using
+AVX-512IFMA and reports gains against its own baseline; it is not a
+cross-platform proof that every X25519-based TLS deployment is a fixed
+percentage faster than P-256. Benchmark the actual Go toolchain and hardware
+under the actual policy mode before making a performance decision.
+
+The FIPS distinction also needs care. RFC 10024 explains how the hybrid groups
+can be implemented with FIPS-approved key derivation, but this does **not**
+make every implementation automatically FIPS compliant. In the RFC's
+regulatory discussion, the certified component requirements differ by group:
+for `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`, the ECDH implementation must
+be certified; for `X25519MLKEM768`, the ML-KEM implementation must be certified.
+Verify the exact validated module, certificate, operational mode, and agency
+requirements with your compliance team. A cloud KMS product's list of
+persistent key types is not, by itself, a measure of which ephemeral TLS
+key-exchange groups a Go process can negotiate.
+
+#### Key exchange is not certificate authentication
+
+TLS 1.3 uses separate mechanisms for **server authentication** and **session
+key agreement**:
+
+1. The certificate chain authenticates the server identity. Its leaf and CA
+   certificates contain public keys used for certificate authentication and
+   chain validation.
+2. The negotiated supported group establishes shared session-key material.
+   `X25519MLKEM768`, for example, combines ephemeral X25519 with ML-KEM-768.
+
+Negotiating `X25519MLKEM768` does not require an X25519 certificate, does not
+change the certificate chain, and does not by itself make certificate
+authentication post-quantum. Conversely, changing a CA certificate chain
+does not prove that the TLS handshake negotiated a hybrid key exchange.
+Measure and validate both properties separately.
 
 Primary references:
 
@@ -315,7 +424,7 @@ process rather than treating these development commands as a full PKI system.
 
 ### Key algorithm considerations
 
-- ECDSA P-256 is widely interoperable and efficient for general TLS use.
+- ECDSA P-256 is widely interoperable and efficient for general TLS use, but distinguish a P-256 **leaf certificate key**, a P-256 **CA certificate key**, and the P-256 **ephemeral key-exchange group**. The Chrome/Edge March 2027 CA policy concerns the second item; see the browser migration section below.
 - RSA remains useful where compatibility requirements demand it. Use a
   currently acceptable key size and signature policy.
 - Ed25519 support depends on the peer ecosystem and policy requirements. Test
@@ -479,6 +588,69 @@ replace it, and the change will be difficult to audit. Install trust anchors
 through the distribution's supported mechanism instead. In containers, inspect
 the trust store **inside the image**; the host's bundle is not automatically
 visible to the container.
+
+### Browser trust-store migration: ECDSA P-256 CA keys
+
+A browser trust-policy change now has a concrete deadline. In a
+[3 December 2026 announcement](https://blog.google/security/keeping-https-connections-safe-in-chrome/),
+the Chrome Security Team said that Chrome intends, from **15 March 2027**, to
+stop trusting Certification Authority (CA) certificates whose public key is
+ECDSA P-256 (`secp256r1`). Sites whose validated certificate path contains
+an affected P-256 CA key are expected to receive a full-page interstitial
+warning in Chrome unless they move to an acceptable replacement chain.
+Microsoft Edge announced the same date and a comparable policy for Edge and
+WebView2 on 4 December 2026. Firefox has described its post-quantum transition
+and its evaluation of moving away from P-256 in the Web PKI, but do not assume
+that Firefox has announced the identical deadline or trust rule.
+
+This is a **CA-certificate trust decision**, not a blanket ban on P-256 in TLS:
+
+- The announced Chrome/Edge condition concerns the public key in a CA
+  certificate in the certificate path—typically an intermediate and/or the
+  root trust anchor. It is not merely a test of the server certificate's
+  issuer-signature algorithm.
+- The site's end-entity (leaf) certificate having an ECDSA P-256 public key is
+  a separate matter. Google and Microsoft also encourage operators to move
+  their own server keys away from P-256, but the published March 2027
+  distrust condition is specifically about CA keys in the chain.
+- The policy does not disable P-256 as a TLS ECDHE group, and it is not
+  satisfied merely by enabling `X25519MLKEM768`. Certificate-chain
+  authentication and ephemeral session-key agreement must be checked
+  independently.
+- A server normally sends its leaf and intermediate certificates, not the
+  root. Inspect the path the browser actually builds and trusts; the root's
+  absence from the TLS `Certificate` message does not make it irrelevant.
+
+**Operator action before 15 March 2027:**
+
+1. Inventory every browser-facing hostname, including alternate names,
+   regional endpoints, CDN edges, and certificates installed by hosting
+   providers.
+2. Inspect the full validated path in Chrome's certificate viewer, including
+   intermediate and root CA certificates. In the certificate details, inspect
+   each CA certificate's Subject Public Key Info. Look for an EC public key
+   on `prime256v1`, `secp256r1`, or P-256.
+3. Ask the CA or hosting provider for a replacement chain that does not rely
+   on an affected P-256 CA key. Reissuing the leaf with a different key alone
+   will not fix a path that still chains to an affected CA.
+4. Separately review the server leaf key algorithm and the TLS 1.3 negotiated
+   key-exchange group. Plan hybrid key exchange where supported, and test the
+   actual client-to-edge and edge-to-origin paths.
+5. Re-test in the affected browser channels after deployment and keep the
+   replacement/rollback plan documented.
+
+`openssl s_client -showcerts` is useful for collecting certificates sent by
+the server, but it usually does not show the root trust anchor selected by a
+browser. Inspect a CA certificate's Subject Public Key Info with:
+
+```sh
+openssl x509 -in intermediate-or-root.pem -noout -text \
+  | grep -E 'Public Key Algorithm|ASN1 OID|NIST CURVE'
+```
+
+Use the browser's validated chain view or provide the intended root and
+intermediates explicitly to a chain-verification tool. Do not conclude that
+a site is unaffected by checking only the leaf certificate.
 
 For current platform instructions, see the [Ubuntu trust-store guide](https://ubuntu.com/server/docs/how-to/security/install-a-root-ca-certificate-in-the-trust-store/), [Red Hat shared system trust-store documentation](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html/securing_networks/using-shared-system-certificates), and [SUSE trust-store documentation](https://documentation.suse.com/smart/security/html/tls-certificates/index.html).
 
@@ -1329,6 +1501,7 @@ chain, and proxy topology before changing security settings.
 | `remote error: tls: unknown certificate` | The remote peer rejected a certificate, commonly in mTLS or a private-CA setup. | Determine which side requested a certificate and inspect that side's trust roots. |
 | HTTP/2 server complains about a required cipher suite | A custom TLS 1.2 suite list may have excluded an HTTP/2-compatible suite. | Remove the unnecessary override and retest HTTP/2 negotiation. |
 | `bad record MAC` | Records could not be authenticated; possible causes include protocol mismatch, broken TLS termination, a faulty intermediary, or corrupted/misrouted traffic. | Reproduce directly against each hop and inspect proxy/LB configuration. Do not assume the certificate is at fault. |
+| TLS 1.3 handshake fails or stalls only through a proxy after enabling hybrid groups | A middlebox may mishandle larger ClientHello/key-share messages, fragmentation, or an unfamiliar supported group. | Inspect the negotiated group and handshake trace at each hop; update the intermediary. Avoid permanently disabling hybrid key exchange without a documented exception. |
 | Works with a DNS name but fails by IP | The certificate may have a DNS SAN but no matching IP SAN. | Use the DNS identity or issue a certificate with the required IP SAN. |
 
 ### Inspect the certificate
@@ -1433,8 +1606,16 @@ compliance assessment.
       hierarchy.
 - [ ] Do not set `tls.Config.KeyLogWriter` in production. It exports session
       secrets for debugging tools and compromises connection confidentiality.
-- [ ] Test TLS inspection devices and older middleboxes before changing
-      post-quantum key-exchange defaults.
+- [ ] Keep Go's default hybrid TLS 1.3 key exchanges enabled unless a measured
+      interoperability issue or documented policy requires a scoped exception.
+- [ ] Verify the negotiated TLS key-exchange group; do not infer hybrid use from
+      configuration alone.
+- [ ] Test ClientHello/key-share size and fragmentation through CDNs, proxies,
+      load balancers, and TLS inspection devices.
+- [ ] Audit every public certificate path for ECDSA P-256 CA keys and plan any
+      required Chrome/Edge chain replacement before 15 March 2027.
+- [ ] Review the leaf certificate key separately from the CA chain and the
+      ephemeral TLS key-exchange group.
 - [ ] Run vulnerability scanning and update the Go toolchain in a controlled
       release process.
 - [ ] Review FIPS requirements separately; FIPS mode changes the set of
@@ -1502,6 +1683,10 @@ At minimum, test:
 - Shutdown while idle and while connections are active.
 - A client timeout during connection establishment and during I/O.
 - A deployment behind the actual reverse proxy or load balancer.
+- TLS 1.3 hybrid key exchange (`X25519MLKEM768`) with a peer that supports it.
+- Classical fallback with a peer that does not support a hybrid group; verify and record the group actually negotiated.
+- Handshakes through every CDN, ingress, TLS inspection device, and middlebox, including large ClientHello/key-share handling.
+- The browser's validated CA path for every public hostname against the announced 15 March 2027 Chrome/Edge P-256 CA-key policy.
 
 ### Vulnerability scanning
 
@@ -1552,9 +1737,21 @@ followed by validation, deployment, reload, and monitoring.
 
 The list below is intentionally broad. A tool can be useful without being a
 runtime dependency or a recommendation for every deployment. Status notes were
-checked on 15 November 2026; upstream release cadence can change, so verify the
+checked on 6 December 2026; upstream release cadence can change, so verify the
 project's releases, security policy, and supported Go versions before adopting
 it.
+
+### Post-quantum TLS and browser trust-policy migration
+
+- [RFC 10024 — Post-Quantum Traditional (PQ/T) Hybrid Key Agreement Mechanisms for TLS 1.3](https://www.rfc-editor.org/rfc/rfc10024) — standards-track definition of `X25519MLKEM768`, `SecP256r1MLKEM768`, and `SecP384r1MLKEM1024`.
+- [NIST FIPS 203 — Module-Lattice-Based Key-Encapsulation Mechanism Standard](https://csrc.nist.gov/pubs/fips/203/final) — ML-KEM specification used by the hybrid groups.
+- [Go `crypto/tls` source and package documentation](https://pkg.go.dev/crypto/tls) — check the current `CurvePreferences`, hybrid group defaults, and `ConnectionState.CurveID` behavior for the exact Go release you deploy.
+- [Google Chrome Security Team: Keeping HTTPS Connections Safe in Chrome](https://blog.google/security/keeping-https-connections-safe-in-chrome/) (3 December 2026) — primary source for Chrome's planned 15 March 2027 P-256 CA-key distrust policy and recommendation to adopt hybrid ML-KEM key agreement.
+- [Microsoft Edge Team: Post-quantum certificate changes coming to Microsoft Edge](https://blogs.windows.com/msedgedev/2026/12/04/post-quantum-certificate-changes-coming-to-microsoft-edge/) (4 December 2026) — Edge and WebView2 policy announcement.
+- [Mozilla: Accelerating Mozilla's post-quantum cryptography transition](https://blog.mozilla.org/en/mozilla/post-quantum-transition/) (December 2026) — Firefox key-share direction and post-quantum authentication roadmap.
+- [USENIX Security 2024: ENG25519 — Faster TLS 1.3 handshake using optimized X25519 and Ed25519](https://www.usenix.org/conference/usenixsecurity24/presentation/zhang-jipeng) — peer-reviewed performance work on a specific AVX-512IFMA-optimized implementation; do not treat its gains as a general X25519-versus-P-256 benchmark.
+- [Shattered: X25519 vs P-256 — 2 IETF Hybrid PQC Groups Compared (2026)](https://shattered.io/x25519-vs-p-256-2026/) — useful engineering comparison and benchmark roundup. Treat its performance claims as workload-specific secondary analysis and verify protocol, FIPS, and browser-policy statements against RFC 10024, NIST, Go, and browser primary sources.
+- [The Decoder: Google is forcing websites to upgrade their encryption by March 2027](https://the-decoder.com/google-is-forcing-websites-to-upgrade-their-encryption-by-march-2027-or-face-full-screen-chrome-warnings/) (4 December 2026) — news summary of Google's announcement; use Google's primary notice above for the exact policy language.
 
 ### Go APIs, standards and protocol references
 
