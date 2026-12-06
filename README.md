@@ -345,7 +345,7 @@ mkdir -p "$out"
 # SANs are mandatory for Go hostname verification; CN=localhost is cosmetic.
 # CA:FALSE and serverAuth make the intended end-entity role explicit.
 openssl req -x509 -new -nodes \
-  -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
   -sha256 -days "$days" \
   -keyout "$out/server.key" \
   -out "$out/server.crt" \
@@ -424,6 +424,7 @@ process rather than treating these development commands as a full PKI system.
 
 ### Key algorithm considerations
 
+- **ECDSA P-384 (`secp384r1`)** is used in this guide's OpenSSL examples. It provides approximately 192-bit classical security strength and avoids the announced Chrome P-256 CA-key migration issue.
 - ECDSA P-256 is widely interoperable and efficient for general TLS use, but distinguish a P-256 **leaf certificate key**, a P-256 **CA certificate key**, and the P-256 **ephemeral key-exchange group**. The Chrome/Edge March 2027 CA policy concerns the second item; see the browser migration section below.
 - RSA remains useful where compatibility requirements demand it. Use a
   currently acceptable key size and signature policy.
